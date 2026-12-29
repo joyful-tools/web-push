@@ -1,0 +1,267 @@
+import { describe, expect, test, vi } from 'vite-plus/test';
+
+import { decodeBase64Url, encodeBase64, encodeBase64Url } from './base64.ts';
+import { concatBytes, encodeUtf8, generateRandomId } from './bytes.ts';
+import { hkdfDerive, hmacSign } from './hkdf.ts';
+import {
+	WebPushResult,
+	buildWebPushRequest,
+	encryptWebPushPayload,
+	exportUncompressedPublicKey,
+	generateVapidHeaders,
+	generateVapidKeys,
+	generateVapidV1Headers,
+	sendWebPush,
+} from './index.ts';
+import { assertVapidKeys, importP256PublicKeyFromRaw, isCryptoKeyPair } from './keys.ts';
+
+import type { PushSubscription, VapidKeys, WebPushMessage } from './index.ts';
+
+const TEST_VAPID_KEYS = {
+	crv: 'P-256',
+	d: 'MM3IEY73Br5_Hdtfknab6QIXqCHXv7S5cZrlD3lrjuk',
+	ext: true,
+	key_ops: ['sign'],
+	kty: 'EC',
+	x: 'YNEmMB5QyQULW4WepHQvn5WWrBXpHGFB51eJ3oJj3k4',
+	y: 'NU3NCQI82-WvNWc2vc9HV8YOIAC9VsMrMhJhi3XS8MQ',
+} satisfies VapidKeys;
+
+const EXPECTED_VAPID_PUBLIC_KEY = 'BGDRJjAeUMkFC1uFnqR0L5-VlqwV6RxhQedXid6CY95ONU3NCQI82-WvNWc2vc9HV8YOIAC9VsMrMhJhi3XS8MQ';
+const FIXED_NOW_MS = 1_487_076_708_000;
+
+async function createTestClientSubscription(): Promise<{
+	readonly subscription: PushSubscription;
+	readonly clientPrivateKey: CryptoKey;
+	readonly clientPublicKeyBytes: Uint8Array<ArrayBuffer>;
+	readonly authSecret: Uint8Array<ArrayBuffer>;
+}> {
+	const keyPair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+	if (!isCryptoKeyPair(keyPair)) {
+		throw new Error('Expected ECDH CryptoKeyPair');
+	}
+	const exportedPublicJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
+	assertVapidKeys(exportedPublicJwk);
+	const clientPublicKeyBytes = exportUncompressedPublicKey(exportedPublicJwk);
+
+	const authSecret = new Uint8Array(new ArrayBuffer(16));
+	crypto.getRandomValues(authSecret);
+
+	return {
+		subscription: {
+			endpoint: 'https://fcm.example.com/fcm/send/1234',
+			keys: {
+				p256dh: encodeBase64Url(clientPublicKeyBytes),
+				auth: encodeBase64Url(authSecret),
+			},
+		},
+		clientPrivateKey: keyPair.privateKey,
+		clientPublicKeyBytes,
+		authSecret,
+	};
+}
+
+async function decryptAes128GcmBody(
+	body: Uint8Array<ArrayBuffer>,
+	clientPrivateKey: CryptoKey,
+	clientPublicKeyBytes: Uint8Array<ArrayBuffer>,
+	authSecret: Uint8Array<ArrayBuffer>,
+): Promise<string> {
+	const salt = body.slice(0, 16);
+	const keyIdLength = body[20] ?? 0;
+	const serverPublicKeyBytes = body.slice(21, 21 + keyIdLength);
+	const ciphertext = body.slice(21 + keyIdLength);
+
+	const serverPublicKey = await importP256PublicKeyFromRaw(serverPublicKeyBytes);
+	const sharedSecret = await crypto.subtle.deriveBits({ name: 'ECDH', public: serverPublicKey }, clientPrivateKey, 256);
+
+	const keyInfo = concatBytes([encodeUtf8('WebPush: info\x00'), clientPublicKeyBytes, serverPublicKeyBytes]);
+	const ikm = await hkdfDerive(sharedSecret, authSecret, keyInfo, 32);
+	const cek = await hkdfDerive(ikm, salt, encodeUtf8('Content-Encoding: aes128gcm\x00'), 16);
+	const nonce = await hkdfDerive(ikm, salt, encodeUtf8('Content-Encoding: nonce\x00'), 12);
+
+	const aesKey = await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['decrypt']);
+	const decrypted = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', tagLength: 128, iv: nonce }, aesKey, ciphertext));
+
+	// Strip trailing 0x00 padding and final RFC 8188 delimiter (0x02).
+	let end = decrypted.length;
+	while (end > 0 && decrypted[end - 1] === 0x00) {
+		end -= 1;
+	}
+	expect(decrypted[end - 1]).toBe(0x02);
+	return new TextDecoder().decode(decrypted.subarray(0, end - 1));
+}
+
+describe('HKDF and byte utilities', () => {
+	test('hmacSign matches Web Crypto HMAC-SHA-256', async () => {
+		const randomKey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']);
+		const ikm = await crypto.subtle.exportKey('raw', randomKey);
+		const data = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+		const key = await crypto.subtle.importKey('raw', ikm, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+		const expected = await crypto.subtle.sign('HMAC', key, data);
+		const actual = await hmacSign(ikm, data);
+		expect(new Uint8Array(actual)).toEqual(new Uint8Array(expected));
+	});
+
+	test('hkdfDerive matches reference vector', async () => {
+		const ikm = new Uint8Array([
+			98, 34, 225, 123, 163, 82, 246, 142, 66, 193, 206, 213, 202, 213, 45, 74, 154, 195, 179, 17, 56, 252, 18, 191, 215, 126, 82, 4, 85,
+			41, 23, 74, 44, 147, 61, 30, 37, 39, 246, 185, 207, 0, 39, 203, 125, 171, 107, 91, 41, 118, 183, 247, 113, 88, 252, 94, 193, 19, 236,
+			71, 86, 144, 219, 72,
+		]);
+		const salt = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+		const info = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+		const derived = new Uint8Array(await hkdfDerive(ikm, salt, info, 32));
+		expect(derived).toEqual(
+			new Uint8Array([
+				47, 101, 226, 47, 104, 106, 117, 246, 2, 90, 117, 101, 86, 202, 192, 46, 216, 254, 37, 79, 74, 60, 158, 29, 195, 1, 154, 227, 84,
+				226, 221, 205,
+			]),
+		);
+	});
+
+	test('generateRandomId produces hex strings of expected length', () => {
+		const id = generateRandomId();
+		expect(id).toMatch(/^[0-9a-f]{32}$/u);
+		expect(generateRandomId(9)).toMatch(/^[0-9a-f]{18}$/u);
+	});
+
+	test('exportUncompressedPublicKey encodes 65-byte uncompressed P-256 point', () => {
+		const exported = exportUncompressedPublicKey({
+			x: '0PuTqTy3UQsmJdQNAJAVtAEl-CnYOWPoxLheHAzJmUg',
+			y: 'sBMHWbagTCLacSSKL_GUu7it7uJ3givR300DHBOtqb0',
+		});
+		expect(encodeBase64(exported)).toBe('BND7k6k8t1ELJiXUDQCQFbQBJfgp2Dlj6MS4XhwMyZlIsBMHWbagTCLacSSKL/GUu7it7uJ3givR300DHBOtqb0=');
+	});
+});
+
+describe('VAPID headers and key generation', () => {
+	test('generateVapidKeys creates verifiable P-256 keys', async () => {
+		const generated = await generateVapidKeys();
+		expect(generated.jwk.kty).toBe('EC');
+		expect(generated.jwk.crv).toBe('P-256');
+		expect(generated.publicKey.length).toBe(87);
+
+		const headers = await generateVapidHeaders('https://push.example.com/send/abc', generated.jwk, 'mailto:ops@example.com');
+		expect(headers.Authorization).toContain(`k=${generated.publicKey}`);
+	});
+
+	test('generateVapidHeaders signs valid RFC 8292 ES256 JWT', async () => {
+		const headers = await generateVapidHeaders('https://example.com/push/123', TEST_VAPID_KEYS, 'mailto:abc@email.com', {
+			now: () => FIXED_NOW_MS,
+		});
+
+		const match = headers.Authorization.match(/^vapid t=(?<token>[^,]+), k=(?<key>[^,]+)$/u);
+		expect(match).toBeTruthy();
+		const token = match?.groups?.token ?? '';
+		const serverKey = match?.groups?.key ?? '';
+		expect(serverKey).toBe(EXPECTED_VAPID_PUBLIC_KEY);
+
+		const [headerPart, bodyPart, signaturePart] = token.split('.');
+		expect(headerPart).toBeDefined();
+		expect(bodyPart).toBeDefined();
+		expect(signaturePart).toBeDefined();
+
+		const decoder = new TextDecoder();
+		expect(JSON.parse(decoder.decode(decodeBase64Url(headerPart ?? '')))).toEqual({ typ: 'JWT', alg: 'ES256' });
+		expect(JSON.parse(decoder.decode(decodeBase64Url(bodyPart ?? '')))).toEqual({
+			aud: 'https://example.com',
+			exp: 1_487_119_908,
+			sub: 'mailto:abc@email.com',
+		});
+
+		const publicCryptoKey = await crypto.subtle.importKey(
+			'jwk',
+			{
+				crv: 'P-256',
+				ext: true,
+				key_ops: ['verify'],
+				kty: 'EC',
+				x: TEST_VAPID_KEYS.x,
+				y: TEST_VAPID_KEYS.y,
+			},
+			{ name: 'ECDSA', namedCurve: 'P-256' },
+			false,
+			['verify'],
+		);
+
+		const valid = await crypto.subtle.verify(
+			{ name: 'ECDSA', hash: 'SHA-256' },
+			publicCryptoKey,
+			decodeBase64Url(signaturePart ?? ''),
+			encodeUtf8(`${headerPart}.${bodyPart}`),
+		);
+		expect(valid).toBe(true);
+	});
+
+	test('generateVapidV1Headers produces WebPush Authorization and Crypto-Key headers', async () => {
+		const headers = await generateVapidV1Headers('https://example.com/', TEST_VAPID_KEYS, 'mailto:abc@email.com', {
+			now: () => FIXED_NOW_MS,
+		});
+		expect(headers.Authorization.startsWith('WebPush ')).toBe(true);
+		expect(headers['Crypto-Key']).toBe(`p256ecdsa=${EXPECTED_VAPID_PUBLIC_KEY}`);
+	});
+});
+
+describe('Web Push encryption and delivery', () => {
+	test('encryptWebPushPayload round-trips RFC 8291 aes128gcm payload decryption', async () => {
+		const client = await createTestClientSubscription();
+		const secretMessage = JSON.stringify({ title: 'Hello', body: 'RFC 8291 works!' });
+
+		const encrypted = await encryptWebPushPayload(secretMessage, client.subscription, 'aes128gcm');
+		expect(encrypted.contentEncoding).toBe('aes128gcm');
+		expect(encrypted.headers['Content-Encoding']).toBe('aes128gcm');
+
+		const decrypted = await decryptAes128GcmBody(encrypted.body, client.clientPrivateKey, client.clientPublicKeyBytes, client.authSecret);
+		expect(decrypted).toBe(secretMessage);
+	});
+
+	test('buildWebPushRequest supports legacy aesgcm headers and optional topic', async () => {
+		const client = await createTestClientSubscription();
+		const message: WebPushMessage = {
+			payload: 'legacy-test',
+			subject: 'mailto:ops@example.com',
+			ttl: 3600,
+			urgency: 'high',
+			topic: 'updates',
+		};
+
+		const request = await buildWebPushRequest(message, client.subscription, TEST_VAPID_KEYS, {
+			contentEncoding: 'aesgcm',
+			now: () => FIXED_NOW_MS,
+		});
+		expect(request.headers['Content-Encoding']).toBe('aesgcm');
+		expect(request.headers.Encryption?.startsWith('salt=')).toBe(true);
+		expect(request.headers['Crypto-Key']?.startsWith('dh=')).toBe(true);
+		expect(request.headers.TTL).toBe('3600');
+		expect(request.headers.Urgency).toBe('high');
+		expect(request.headers.Topic).toBe('updates');
+	});
+
+	test('sendWebPush classifies HTTP responses into SUCCESS, NOT_SUBSCRIBED, and ERROR', async () => {
+		const client = await createTestClientSubscription();
+		const message: WebPushMessage = {
+			payload: 'hello',
+			subject: 'mailto:ops@example.com',
+			ttl: 3600,
+			urgency: 'normal',
+		};
+
+		const okFetch = vi.fn<typeof globalThis.fetch>(async () => new Response(undefined, { status: 201 }));
+		const okResult = await sendWebPush(message, client.subscription, TEST_VAPID_KEYS, { fetch: okFetch });
+		expect(okResult.result).toBe(WebPushResult.SUCCESS);
+		expect(okFetch).toHaveBeenCalledTimes(1);
+
+		for (const status of [400, 401, 403, 404, 410]) {
+			const unsubFetch = vi.fn<typeof globalThis.fetch>(async () => new Response('gone', { status }));
+			const unsubResult = await sendWebPush(message, client.subscription, TEST_VAPID_KEYS, { fetch: unsubFetch });
+			expect(unsubResult.result).toBe(WebPushResult.NOT_SUBSCRIBED);
+		}
+
+		const errorFetch = vi.fn<typeof globalThis.fetch>(async () => new Response('boom', { status: 500 }));
+		const errorResult = await sendWebPush(message, client.subscription, TEST_VAPID_KEYS, { fetch: errorFetch });
+		expect(errorResult.result).toBe(WebPushResult.ERROR);
+	});
+});
