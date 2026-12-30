@@ -1,6 +1,6 @@
 {
 	"name": "@joyful.tools/web-push",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Zero-dependency Web Crypto Web Push (RFC 8291 aes128gcm, aesgcm, RFC 8292 VAPID) library for Node.js and edge runtimes",
 	"type": "module",
 	"license": "MIT",
