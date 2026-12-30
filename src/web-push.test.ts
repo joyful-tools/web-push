@@ -264,4 +264,69 @@ describe('Web Push encryption and delivery', () => {
 		const errorResult = await sendWebPush(message, client.subscription, TEST_VAPID_KEYS, { fetch: errorFetch });
 		expect(errorResult.result).toBe(WebPushResult.ERROR);
 	});
+
+	test('encryptWebPushPayload round-trips legacy aesgcm decryption and Uint8Array payloads', async () => {
+		const client = await createTestClientSubscription();
+		const binaryPayload = new TextEncoder().encode('binary-web-push-payload');
+
+		const encrypted = await encryptWebPushPayload(binaryPayload, client.subscription, 'aesgcm');
+		expect(encrypted.contentEncoding).toBe('aesgcm');
+
+		const saltEncoded = encrypted.headers.Encryption?.replace('salt=', '') ?? '';
+		const serverKeyEncoded = encrypted.headers['Crypto-Key']?.replace('dh=', '') ?? '';
+		const salt = decodeBase64Url(saltEncoded);
+		const serverPublicKeyBytes = decodeBase64Url(serverKeyEncoded);
+
+		const serverPublicKey = await importP256PublicKeyFromRaw(serverPublicKeyBytes);
+		const sharedSecret = await crypto.subtle.deriveBits({ name: 'ECDH', public: serverPublicKey }, client.clientPrivateKey, 256);
+
+		const prk = await hkdfDerive(sharedSecret, client.authSecret, encodeUtf8('Content-Encoding: auth\x00'), 32);
+		const context = concatBytes([
+			encodeUtf8('P-256\x00'),
+			new Uint8Array([0x00, client.clientPublicKeyBytes.byteLength]),
+			client.clientPublicKeyBytes,
+			new Uint8Array([0x00, serverPublicKeyBytes.byteLength]),
+			serverPublicKeyBytes,
+		]);
+		const cek = await hkdfDerive(prk, salt, concatBytes([encodeUtf8('Content-Encoding: aesgcm\x00'), context]), 16);
+		const nonce = await hkdfDerive(prk, salt, concatBytes([encodeUtf8('Content-Encoding: nonce\x00'), context]), 12);
+
+		const aesKey = await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['decrypt']);
+		const decrypted = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', tagLength: 128, iv: nonce }, aesKey, encrypted.body));
+		// First 2 bytes are big-endian padding length (0).
+		expect(decrypted[0]).toBe(0);
+		expect(decrypted[1]).toBe(0);
+		expect(new TextDecoder().decode(decrypted.subarray(2))).toBe('binary-web-push-payload');
+	});
+
+	test('validates invalid TTL, VAPID expiration, keys, HKDF length, and random ID length', async () => {
+		const client = await createTestClientSubscription();
+
+		await expect(
+			buildWebPushRequest({ payload: 'x', subject: 'mailto:ops@example.com', ttl: -1 }, client.subscription, TEST_VAPID_KEYS),
+		).rejects.toThrowError(RangeError);
+
+		await expect(
+			generateVapidHeaders('https://example.com/', TEST_VAPID_KEYS, 'mailto:ops@example.com', { expirationSeconds: 90_000 }),
+		).rejects.toThrowError(RangeError);
+
+		await expect(
+			encryptWebPushPayload('hello', {
+				endpoint: client.subscription.endpoint,
+				keys: { p256dh: client.subscription.keys.p256dh, auth: 'c2hvcnQ' },
+			}),
+		).rejects.toThrowError(/auth secret must be 16 bytes/u);
+
+		await expect(
+			encryptWebPushPayload('hello', {
+				endpoint: client.subscription.endpoint,
+				keys: { p256dh: 'c2hvcnQ', auth: client.subscription.keys.auth },
+			}),
+		).rejects.toThrowError(/65-byte uncompressed P-256/u);
+
+		expect(() => generateRandomId(0)).toThrowError(RangeError);
+		await expect(hkdfDerive(new Uint8Array(16), new Uint8Array(16), new Uint8Array(4), 64)).rejects.toThrowError(RangeError);
+		expect(() => assertVapidKeys({ kty: 'EC' })).toThrowError(/x and y coordinates/u);
+		expect(() => exportUncompressedPublicKey({ x: 'c2hvcnQ', y: 'c2hvcnQ' })).toThrowError(/Invalid P-256/u);
+	});
 });
