@@ -1,19 +1,25 @@
 import { describe, expect, test, vi } from 'vite-plus/test';
 
 import { decodeBase64Url, encodeBase64, encodeBase64Url } from './base64.ts';
-import { concatBytes, encodeUtf8, generateRandomId } from './bytes.ts';
+import { concatBytes, encodeUtf8 } from './bytes.ts';
 import { hkdfDerive, hmacSign } from './hkdf.ts';
 import {
+	MAX_AES128GCM_PAYLOAD_BYTES,
 	WebPushResult,
+	assertVapidKeys,
 	buildWebPushRequest,
+	createWebPushClient,
 	encryptWebPushPayload,
 	exportUncompressedPublicKey,
 	generateVapidHeaders,
 	generateVapidKeys,
 	generateVapidV1Headers,
+	importVapidKeys,
+	isValidVapidSubject,
+	isValidWebPushTopic,
 	sendWebPush,
 } from './index.ts';
-import { assertVapidKeys, importP256PublicKeyFromRaw, isCryptoKeyPair } from './keys.ts';
+import { assertP256PublicKeyJwk, importP256PublicKeyFromRaw, isCryptoKeyPair } from './keys.ts';
 
 import type { PushSubscription, VapidKeys, WebPushMessage } from './index.ts';
 
@@ -41,7 +47,7 @@ async function createTestClientSubscription(): Promise<{
 		throw new Error('Expected ECDH CryptoKeyPair');
 	}
 	const exportedPublicJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
-	assertVapidKeys(exportedPublicJwk);
+	assertP256PublicKeyJwk(exportedPublicJwk);
 	const clientPublicKeyBytes = exportUncompressedPublicKey(exportedPublicJwk);
 
 	const authSecret = new Uint8Array(new ArrayBuffer(16));
@@ -120,12 +126,6 @@ describe('HKDF and byte utilities', () => {
 				226, 221, 205,
 			]),
 		);
-	});
-
-	test('generateRandomId produces hex strings of expected length', () => {
-		const id = generateRandomId();
-		expect(id).toMatch(/^[0-9a-f]{32}$/u);
-		expect(generateRandomId(9)).toMatch(/^[0-9a-f]{18}$/u);
 	});
 
 	test('exportUncompressedPublicKey encodes 65-byte uncompressed P-256 point', () => {
@@ -240,7 +240,7 @@ describe('Web Push encryption and delivery', () => {
 		expect(request.headers.Topic).toBe('updates');
 	});
 
-	test('sendWebPush classifies HTTP responses into SUCCESS, NOT_SUBSCRIBED, and ERROR', async () => {
+	test('sendWebPush classifies 404/410 as NOT_SUBSCRIBED and 400/401/403/500 as ERROR', async () => {
 		const client = await createTestClientSubscription();
 		const message: WebPushMessage = {
 			payload: 'hello',
@@ -254,15 +254,107 @@ describe('Web Push encryption and delivery', () => {
 		expect(okResult.result).toBe(WebPushResult.SUCCESS);
 		expect(okFetch).toHaveBeenCalledTimes(1);
 
-		for (const status of [400, 401, 403, 404, 410]) {
+		for (const status of [404, 410]) {
 			const unsubFetch = vi.fn<typeof globalThis.fetch>(async () => new Response('gone', { status }));
 			const unsubResult = await sendWebPush(message, client.subscription, TEST_VAPID_KEYS, { fetch: unsubFetch });
 			expect(unsubResult.result).toBe(WebPushResult.NOT_SUBSCRIBED);
 		}
 
-		const errorFetch = vi.fn<typeof globalThis.fetch>(async () => new Response('boom', { status: 500 }));
-		const errorResult = await sendWebPush(message, client.subscription, TEST_VAPID_KEYS, { fetch: errorFetch });
-		expect(errorResult.result).toBe(WebPushResult.ERROR);
+		for (const status of [400, 401, 403, 429, 500]) {
+			const errorFetch = vi.fn<typeof globalThis.fetch>(async () => new Response('error', { status }));
+			const errorResult = await sendWebPush(message, client.subscription, TEST_VAPID_KEYS, { fetch: errorFetch });
+			expect(errorResult.result).toBe(WebPushResult.ERROR);
+		}
+	});
+
+	test('sendWebPush forwards AbortSignal to fetch', async () => {
+		const client = await createTestClientSubscription();
+		const controller = new AbortController();
+		let receivedSignal: AbortSignal | undefined;
+
+		const spyFetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+			receivedSignal = init?.signal ?? undefined;
+			return new Response(undefined, { status: 201 });
+		});
+
+		await sendWebPush(
+			{
+				payload: 'hello',
+				subject: 'https://example.com',
+				ttl: 60,
+			},
+			client.subscription,
+			TEST_VAPID_KEYS,
+			{ fetch: spyFetch, signal: controller.signal },
+		);
+
+		expect(receivedSignal).toBe(controller.signal);
+	});
+
+	test('importVapidKeys and raw { publicKey, privateKey } input match JWK signing', async () => {
+		const generated = await generateVapidKeys();
+		const imported = importVapidKeys(generated.publicKey, generated.privateKey);
+		expect(imported.x).toBe(generated.jwk.x);
+		expect(imported.y).toBe(generated.jwk.y);
+		expect(imported.d).toBe(generated.jwk.d);
+
+		const fromHelper = importVapidKeys(EXPECTED_VAPID_PUBLIC_KEY, TEST_VAPID_KEYS.d);
+		expect(fromHelper.x).toBe(TEST_VAPID_KEYS.x);
+		expect(fromHelper.y).toBe(TEST_VAPID_KEYS.y);
+		expect(fromHelper.d).toBe(TEST_VAPID_KEYS.d);
+
+		const headers = await generateVapidHeaders(
+			'https://example.com/push/123',
+			{ publicKey: EXPECTED_VAPID_PUBLIC_KEY, privateKey: TEST_VAPID_KEYS.d },
+			'https://example.com',
+			{ now: () => FIXED_NOW_MS },
+		);
+		expect(headers.Authorization).toContain(`k=${EXPECTED_VAPID_PUBLIC_KEY}`);
+	});
+
+	test('createWebPushClient reuses the imported VAPID signing CryptoKey across calls', async () => {
+		const client = await createTestClientSubscription();
+		const importKeySpy = vi.spyOn(crypto.subtle, 'importKey');
+		try {
+			const pushClient = createWebPushClient(
+				{ publicKey: EXPECTED_VAPID_PUBLIC_KEY, privateKey: TEST_VAPID_KEYS.d },
+				{ now: () => FIXED_NOW_MS },
+			);
+
+			const headers1 = await pushClient.generateVapidHeaders('https://example.com/a', 'mailto:ops@example.com');
+			const headers2 = await pushClient.generateVapidV1Headers('https://example.com/b', 'mailto:ops@example.com');
+			expect(headers1.Authorization).toContain(`k=${EXPECTED_VAPID_PUBLIC_KEY}`);
+			expect(headers2['Crypto-Key']).toBe(`p256ecdsa=${EXPECTED_VAPID_PUBLIC_KEY}`);
+
+			const fetchMock = vi.fn<typeof globalThis.fetch>(async () => new Response(undefined, { status: 201 }));
+			const request = await pushClient.buildRequest({ payload: 'one', subject: 'mailto:ops@example.com', ttl: 60 }, client.subscription);
+			expect(request.headers.Authorization).toContain(`k=${EXPECTED_VAPID_PUBLIC_KEY}`);
+
+			const delivery = await pushClient.send({ payload: 'two', subject: 'mailto:ops@example.com', ttl: 60 }, client.subscription, {
+				fetch: fetchMock,
+			});
+			expect(delivery.result).toBe(WebPushResult.SUCCESS);
+
+			const ecdsaImports = importKeySpy.mock.calls.filter((call) => {
+				const algorithm = call[2];
+				return typeof algorithm === 'object' && 'name' in algorithm && algorithm.name === 'ECDSA';
+			});
+			expect(ecdsaImports).toHaveLength(1);
+		} finally {
+			importKeySpy.mockRestore();
+		}
+	});
+
+	test('encryptWebPushPayload enforces the single-record aes128gcm byte ceiling', async () => {
+		const client = await createTestClientSubscription();
+		const maxPayload = 'a'.repeat(MAX_AES128GCM_PAYLOAD_BYTES);
+
+		const encrypted = await encryptWebPushPayload(maxPayload, client.subscription, 'aes128gcm');
+		const decrypted = await decryptAes128GcmBody(encrypted.body, client.clientPrivateKey, client.clientPublicKeyBytes, client.authSecret);
+		expect(decrypted).toBe(maxPayload);
+
+		const oversizedPayload = new Uint8Array(MAX_AES128GCM_PAYLOAD_BYTES + 1);
+		await expect(encryptWebPushPayload(oversizedPayload, client.subscription, 'aes128gcm')).rejects.toThrowError(RangeError);
 	});
 
 	test('encryptWebPushPayload round-trips legacy aesgcm decryption and Uint8Array payloads', async () => {
@@ -299,12 +391,35 @@ describe('Web Push encryption and delivery', () => {
 		expect(new TextDecoder().decode(decrypted.subarray(2))).toBe('binary-web-push-payload');
 	});
 
-	test('validates invalid TTL, VAPID expiration, keys, HKDF length, and random ID length', async () => {
+	test('validates invalid TTL, topic, subject, VAPID expiration, keys, and HKDF length', async () => {
 		const client = await createTestClientSubscription();
+
+		expect(isValidWebPushTopic('ci-status_1')).toBe(true);
+		expect(isValidWebPushTopic('')).toBe(false);
+		expect(isValidWebPushTopic('a'.repeat(33))).toBe(false);
+		expect(isValidWebPushTopic('bad topic!')).toBe(false);
+
+		expect(isValidVapidSubject('mailto:ops@example.com')).toBe(true);
+		expect(isValidVapidSubject('https://example.com')).toBe(true);
+		expect(isValidVapidSubject('http://example.com')).toBe(false);
+		expect(isValidVapidSubject('mailto:')).toBe(false);
+		expect(isValidVapidSubject('not-a-uri')).toBe(false);
 
 		await expect(
 			buildWebPushRequest({ payload: 'x', subject: 'mailto:ops@example.com', ttl: -1 }, client.subscription, TEST_VAPID_KEYS),
 		).rejects.toThrowError(RangeError);
+
+		await expect(
+			buildWebPushRequest(
+				{ payload: 'x', subject: 'mailto:ops@example.com', ttl: 60, topic: 'invalid topic!' },
+				client.subscription,
+				TEST_VAPID_KEYS,
+			),
+		).rejects.toThrowError(RangeError);
+
+		await expect(generateVapidHeaders('https://example.com/', TEST_VAPID_KEYS, 'http://insecure.example.com')).rejects.toThrowError(
+			/mailto: or https:\/\//u,
+		);
 
 		await expect(
 			generateVapidHeaders('https://example.com/', TEST_VAPID_KEYS, 'mailto:ops@example.com', { expirationSeconds: 90_000 }),
@@ -324,9 +439,11 @@ describe('Web Push encryption and delivery', () => {
 			}),
 		).rejects.toThrowError(/65-byte uncompressed P-256/u);
 
-		expect(() => generateRandomId(0)).toThrowError(RangeError);
 		await expect(hkdfDerive(new Uint8Array(16), new Uint8Array(16), new Uint8Array(4), 64)).rejects.toThrowError(RangeError);
-		expect(() => assertVapidKeys({ kty: 'EC' })).toThrowError(/x and y coordinates/u);
+		expect(() => assertVapidKeys({ kty: 'EC' })).toThrowError(/x, y, and d coordinates/u);
+		expect(() => assertVapidKeys({ kty: 'EC', x: TEST_VAPID_KEYS.x, y: TEST_VAPID_KEYS.y })).toThrowError(/x, y, and d coordinates/u);
+		expect(() => importVapidKeys('c2hvcnQ', TEST_VAPID_KEYS.d)).toThrowError(/65-byte uncompressed P-256/u);
+		expect(() => importVapidKeys(EXPECTED_VAPID_PUBLIC_KEY, 'c2hvcnQ')).toThrowError(/32-byte P-256 private key/u);
 		expect(() => exportUncompressedPublicKey({ x: 'c2hvcnQ', y: 'c2hvcnQ' })).toThrowError(/Invalid P-256/u);
 	});
 });

@@ -21,17 +21,3 @@ export function encodeUtf8(value: string): Uint8Array<ArrayBuffer> {
 	bytes.set(encoded);
 	return bytes;
 }
-
-export function generateRandomId(byteLength: number = 16): string {
-	if (!Number.isInteger(byteLength) || byteLength < 1) {
-		throw new RangeError('byteLength must be a positive integer');
-	}
-	const bytes = new Uint8Array(byteLength);
-	crypto.getRandomValues(bytes);
-
-	let hex = '';
-	for (const byte of bytes) {
-		hex += byte.toString(16).padStart(2, '0');
-	}
-	return hex;
-}

@@ -1,12 +1,17 @@
 import { decodeBase64Url, encodeBase64Url } from './base64.ts';
 import { concatBytes, encodeUtf8 } from './bytes.ts';
 import { hkdfDerive } from './hkdf.ts';
-import { assertVapidKeys, exportUncompressedPublicKey, importP256PublicKeyFromRaw, isCryptoKeyPair } from './keys.ts';
+import { assertP256PublicKeyJwk, exportUncompressedPublicKey, importP256PublicKeyFromRaw, isCryptoKeyPair } from './keys.ts';
 
 import type { PushSubscription, WebPushContentEncoding } from './types.ts';
 
 const DEFAULT_RECORD_SIZE = 4096;
+const AES_GCM_TAG_BYTE_LENGTH = 16;
+const AES128GCM_DELIMITER_BYTE_LENGTH = 1;
 const SALT_BYTE_LENGTH = 16;
+
+/** Maximum plaintext byte length for a single RFC 8188 `aes128gcm` record (`rs = 4096`). */
+export const MAX_AES128GCM_PAYLOAD_BYTES = DEFAULT_RECORD_SIZE - AES_GCM_TAG_BYTE_LENGTH - AES128GCM_DELIMITER_BYTE_LENGTH;
 
 export interface EncryptedWebPushPayload {
 	readonly contentEncoding: WebPushContentEncoding;
@@ -20,6 +25,12 @@ export async function encryptWebPushPayload(
 	contentEncoding: WebPushContentEncoding = 'aes128gcm',
 ): Promise<EncryptedWebPushPayload> {
 	const payloadBytes = typeof payload === 'string' ? encodeUtf8(payload) : copyToArrayBufferBytes(payload);
+	if (contentEncoding === 'aes128gcm' && payloadBytes.byteLength > MAX_AES128GCM_PAYLOAD_BYTES) {
+		throw new RangeError(
+			`Web Push aes128gcm payload exceeds single-record maximum of ${MAX_AES128GCM_PAYLOAD_BYTES} bytes (received ${payloadBytes.byteLength} bytes)`,
+		);
+	}
+
 	const clientPublicKeyBytes = decodeBase64Url(subscription.keys.p256dh);
 	const authSecretBytes = decodeBase64Url(subscription.keys.auth);
 
@@ -34,7 +45,7 @@ export async function encryptWebPushPayload(
 	}
 
 	const exportedServerJwk = await crypto.subtle.exportKey('jwk', ephemeralKeyPair.publicKey);
-	assertVapidKeys(exportedServerJwk);
+	assertP256PublicKeyJwk(exportedServerJwk);
 	const serverPublicKeyBytes = exportUncompressedPublicKey(exportedServerJwk);
 
 	const sharedSecret = await crypto.subtle.deriveBits({ name: 'ECDH', public: clientPublicKey }, ephemeralKeyPair.privateKey, 256);

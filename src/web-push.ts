@@ -1,33 +1,44 @@
 import { encryptWebPushPayload } from './encryption.ts';
 import { WebPushResult } from './result.ts';
-import { generateVapidHeaders } from './vapid.ts';
+import { generateVapidHeadersWithPreparedKey, generateVapidV1HeadersWithPreparedKey, prepareVapidKey } from './vapid.ts';
 
 import type {
 	PushSubscription,
-	VapidKeys,
+	VapidHeaderOptions,
+	VapidKeysInput,
+	WebPushClient,
 	WebPushMessage,
 	WebPushRequest,
 	WebPushRequestOptions,
 	WebPushResponse,
 	WebPushSendOptions,
 } from './types.ts';
+import type { PreparedVapidKey } from './vapid.ts';
+
+const WEB_PUSH_TOPIC_PATTERN = /^[A-Za-z0-9_-]{1,32}$/u;
 
 /**
- * Pure cryptographic builder that produces the HTTP request details for a Web Push message
- * without performing network I/O.
+ * Returns `true` if `topic` is a valid RFC 8030 `Topic` header value (1 to 32 URL-safe characters).
  */
-export async function buildWebPushRequest(
+export function isValidWebPushTopic(topic: string): boolean {
+	return WEB_PUSH_TOPIC_PATTERN.test(topic);
+}
+
+async function buildWebPushRequestWithPreparedKey(
 	message: WebPushMessage,
 	subscription: PushSubscription,
-	vapidKeys: VapidKeys,
+	preparedKey: PreparedVapidKey,
 	options?: WebPushRequestOptions,
 ): Promise<WebPushRequest> {
 	if (!Number.isInteger(message.ttl) || message.ttl < 0) {
 		throw new RangeError('Web Push message ttl must be a non-negative integer');
 	}
+	if (message.topic !== undefined && !isValidWebPushTopic(message.topic)) {
+		throw new RangeError('Web Push message topic must be 1 to 32 URL-safe characters ([A-Za-z0-9_-])');
+	}
 
 	const [vapidHeaders, encrypted] = await Promise.all([
-		generateVapidHeaders(subscription.endpoint, vapidKeys, message.subject, options),
+		generateVapidHeadersWithPreparedKey(subscription.endpoint, preparedKey, message.subject, options),
 		encryptWebPushPayload(message.payload, subscription, options?.contentEncoding),
 	]);
 
@@ -53,23 +64,23 @@ export async function buildWebPushRequest(
 	};
 }
 
-/**
- * Encrypts, signs, and delivers a Web Push notification using `fetch`.
- */
-export async function sendWebPush(
+async function sendWebPushWithPreparedKey(
 	message: WebPushMessage,
 	subscription: PushSubscription,
-	vapidKeys: VapidKeys,
+	preparedKey: PreparedVapidKey,
 	options?: WebPushSendOptions,
 ): Promise<WebPushResponse> {
-	const request = await buildWebPushRequest(message, subscription, vapidKeys, options);
+	const request = await buildWebPushRequestWithPreparedKey(message, subscription, preparedKey, options);
 	const fetchImplementation = options?.fetch ?? globalThis.fetch;
 
-	const response = await fetchImplementation(request.url, {
+	const init: RequestInit = {
 		method: request.method,
 		headers: request.headers,
 		body: request.body,
-	});
+		...(options?.signal !== undefined ? { signal: options.signal } : {}),
+	};
+
+	const response = await fetchImplementation(request.url, init);
 
 	if (response.ok) {
 		return {
@@ -78,20 +89,75 @@ export async function sendWebPush(
 		};
 	}
 
-	switch (response.status) {
-		case 400:
-		case 401:
-		case 403:
-		case 404:
-		case 410:
-			return {
-				result: WebPushResult.NOT_SUBSCRIBED,
-				response,
-			};
-		default:
-			return {
-				result: WebPushResult.ERROR,
-				response,
-			};
+	// Only 404 and 410 reliably indicate an expired or unknown subscription; 400/401/403 can be server-side VAPID or header errors.
+	if (response.status === 404 || response.status === 410) {
+		return {
+			result: WebPushResult.NOT_SUBSCRIBED,
+			response,
+		};
 	}
+
+	return {
+		result: WebPushResult.ERROR,
+		response,
+	};
+}
+
+/**
+ * Pure cryptographic builder that produces the HTTP request details for a Web Push message
+ * without performing network I/O.
+ */
+export async function buildWebPushRequest(
+	message: WebPushMessage,
+	subscription: PushSubscription,
+	vapidKeys: VapidKeysInput,
+	options?: WebPushRequestOptions,
+): Promise<WebPushRequest> {
+	return buildWebPushRequestWithPreparedKey(message, subscription, prepareVapidKey(vapidKeys), options);
+}
+
+/**
+ * Encrypts, signs, and delivers a Web Push notification using `fetch`.
+ */
+export async function sendWebPush(
+	message: WebPushMessage,
+	subscription: PushSubscription,
+	vapidKeys: VapidKeysInput,
+	options?: WebPushSendOptions,
+): Promise<WebPushResponse> {
+	return sendWebPushWithPreparedKey(message, subscription, prepareVapidKey(vapidKeys), options);
+}
+
+/**
+ * Creates a reusable Web Push client that caches the imported VAPID signing `CryptoKey` across messages.
+ */
+export function createWebPushClient(vapidKeys: VapidKeysInput, defaultOptions?: WebPushSendOptions): WebPushClient {
+	const preparedKey = prepareVapidKey(vapidKeys);
+
+	return {
+		generateVapidHeaders(endpoint: string, subject: string, options?: VapidHeaderOptions) {
+			return generateVapidHeadersWithPreparedKey(endpoint, preparedKey, subject, {
+				...defaultOptions,
+				...options,
+			});
+		},
+		generateVapidV1Headers(endpoint: string, subject: string, options?: VapidHeaderOptions) {
+			return generateVapidV1HeadersWithPreparedKey(endpoint, preparedKey, subject, {
+				...defaultOptions,
+				...options,
+			});
+		},
+		buildRequest(message: WebPushMessage, subscription: PushSubscription, options?: WebPushRequestOptions) {
+			return buildWebPushRequestWithPreparedKey(message, subscription, preparedKey, {
+				...defaultOptions,
+				...options,
+			});
+		},
+		send(message: WebPushMessage, subscription: PushSubscription, options?: WebPushSendOptions) {
+			return sendWebPushWithPreparedKey(message, subscription, preparedKey, {
+				...defaultOptions,
+				...options,
+			});
+		},
+	};
 }

@@ -1,24 +1,76 @@
 import { encodeBase64Url } from './base64.ts';
 import { encodeUtf8 } from './bytes.ts';
-import { exportUncompressedPublicKey } from './keys.ts';
+import { exportUncompressedPublicKey, normalizeVapidKeys } from './keys.ts';
 
-import type { VapidHeaderOptions, VapidKeys } from './types.ts';
+import type { VapidHeaderOptions, VapidKeysInput } from './types.ts';
 
 const DEFAULT_EXPIRATION_SECONDS = 12 * 60 * 60;
 const MAX_EXPIRATION_SECONDS = 24 * 60 * 60;
 
-async function signJwt(unsignedToken: string, vapidKeys: VapidKeys): Promise<string> {
-	const signingKey = await crypto.subtle.importKey('jwk', vapidKeys, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+export interface PreparedVapidKey {
+	readonly serverKey: string;
+	readonly getSigningKey: () => Promise<CryptoKey>;
+}
+
+/**
+ * Returns `true` if `subject` is a valid RFC 8292 VAPID subject URI (`mailto:...` or `https://...`).
+ */
+export function isValidVapidSubject(subject: string): boolean {
+	try {
+		const parsed = new URL(subject);
+		if (parsed.protocol === 'https:') {
+			return parsed.hostname.length > 0;
+		}
+		if (parsed.protocol === 'mailto:') {
+			return parsed.pathname.trim().length > 0;
+		}
+		return false;
+	} catch {
+		return false;
+	}
+}
+
+function assertValidVapidSubject(subject: string): void {
+	if (!isValidVapidSubject(subject)) {
+		throw new Error('VAPID subject must be a valid mailto: or https:// URI');
+	}
+}
+
+export function prepareVapidKey(vapidKeys: VapidKeysInput): PreparedVapidKey {
+	const jwk = normalizeVapidKeys(vapidKeys);
+	const serverKey = encodeBase64Url(exportUncompressedPublicKey(jwk));
+	let signingKeyPromise: Promise<CryptoKey> | undefined;
+
+	return {
+		serverKey,
+		getSigningKey(): Promise<CryptoKey> {
+			if (signingKeyPromise === undefined) {
+				signingKeyPromise = crypto.subtle
+					.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'])
+					.catch((error: unknown) => {
+						signingKeyPromise = undefined;
+						throw error;
+					});
+			}
+			return signingKeyPromise;
+		},
+	};
+}
+
+async function signJwt(unsignedToken: string, preparedKey: PreparedVapidKey): Promise<string> {
+	const signingKey = await preparedKey.getSigningKey();
 	const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signingKey, encodeUtf8(unsignedToken));
 	return encodeBase64Url(new Uint8Array(signature));
 }
 
-async function generateVapidToken(
+async function generateVapidTokenWithPreparedKey(
 	endpoint: string,
-	vapidKeys: VapidKeys,
+	preparedKey: PreparedVapidKey,
 	subject: string,
 	options?: VapidHeaderOptions,
 ): Promise<{ readonly token: string; readonly serverKey: string }> {
+	assertValidVapidSubject(subject);
+
 	const expirationSeconds = options?.expirationSeconds ?? DEFAULT_EXPIRATION_SECONDS;
 	if (!Number.isInteger(expirationSeconds) || expirationSeconds < 1 || expirationSeconds > MAX_EXPIRATION_SECONDS) {
 		throw new RangeError(`VAPID expirationSeconds must be an integer between 1 and ${MAX_EXPIRATION_SECONDS}`);
@@ -26,7 +78,6 @@ async function generateVapidToken(
 
 	const nowMilliseconds = options?.now ? options.now() : Date.now();
 	const pushServiceUrl = new URL(endpoint);
-	const serverKey = encodeBase64Url(exportUncompressedPublicKey(vapidKeys));
 
 	const header = {
 		typ: 'JWT',
@@ -39,10 +90,35 @@ async function generateVapidToken(
 	};
 
 	const unsignedToken = `${encodeJsonBase64Url(header)}.${encodeJsonBase64Url(payload)}`;
-	const signature = await signJwt(unsignedToken, vapidKeys);
+	const signature = await signJwt(unsignedToken, preparedKey);
 	return {
 		token: `${unsignedToken}.${signature}`,
-		serverKey,
+		serverKey: preparedKey.serverKey,
+	};
+}
+
+export async function generateVapidHeadersWithPreparedKey(
+	endpoint: string,
+	preparedKey: PreparedVapidKey,
+	subject: string,
+	options?: VapidHeaderOptions,
+): Promise<{ readonly Authorization: string }> {
+	const { token, serverKey } = await generateVapidTokenWithPreparedKey(endpoint, preparedKey, subject, options);
+	return {
+		Authorization: `vapid t=${token}, k=${serverKey}`,
+	};
+}
+
+export async function generateVapidV1HeadersWithPreparedKey(
+	endpoint: string,
+	preparedKey: PreparedVapidKey,
+	subject: string,
+	options?: VapidHeaderOptions,
+): Promise<{ readonly Authorization: string; readonly 'Crypto-Key': string }> {
+	const { token, serverKey } = await generateVapidTokenWithPreparedKey(endpoint, preparedKey, subject, options);
+	return {
+		Authorization: `WebPush ${token}`,
+		'Crypto-Key': `p256ecdsa=${serverKey}`,
 	};
 }
 
@@ -51,14 +127,11 @@ async function generateVapidToken(
  */
 export async function generateVapidHeaders(
 	endpoint: string,
-	vapidKeys: VapidKeys,
+	vapidKeys: VapidKeysInput,
 	subject: string,
 	options?: VapidHeaderOptions,
 ): Promise<{ readonly Authorization: string }> {
-	const { token, serverKey } = await generateVapidToken(endpoint, vapidKeys, subject, options);
-	return {
-		Authorization: `vapid t=${token}, k=${serverKey}`,
-	};
+	return generateVapidHeadersWithPreparedKey(endpoint, prepareVapidKey(vapidKeys), subject, options);
 }
 
 /**
@@ -66,15 +139,11 @@ export async function generateVapidHeaders(
  */
 export async function generateVapidV1Headers(
 	endpoint: string,
-	vapidKeys: VapidKeys,
+	vapidKeys: VapidKeysInput,
 	subject: string,
 	options?: VapidHeaderOptions,
 ): Promise<{ readonly Authorization: string; readonly 'Crypto-Key': string }> {
-	const { token, serverKey } = await generateVapidToken(endpoint, vapidKeys, subject, options);
-	return {
-		Authorization: `WebPush ${token}`,
-		'Crypto-Key': `p256ecdsa=${serverKey}`,
-	};
+	return generateVapidV1HeadersWithPreparedKey(endpoint, prepareVapidKey(vapidKeys), subject, options);
 }
 
 function encodeJsonBase64Url(value: Record<string, unknown>): string {

@@ -27,17 +27,33 @@ export interface WebPushMessage {
 	readonly topic?: string;
 }
 
-/** P-256 JWK key pair containing at minimum public coordinates `x` and `y` (and `d` for signing). */
-export type VapidKeys = JsonWebKey & {
+/** Public P-256 JWK coordinates (`x` and `y`). */
+export type VapidPublicKey = JsonWebKey & {
 	readonly x: string;
 	readonly y: string;
 };
 
+/** P-256 JWK key pair containing public coordinates (`x`, `y`) and private coordinate (`d`) for VAPID signing. */
+export type VapidKeys = VapidPublicKey & {
+	readonly d: string;
+};
+
+/** Base64url-encoded raw P-256 VAPID key pair (65-byte uncompressed public key and 32-byte private key). */
+export interface RawVapidKeys {
+	readonly publicKey: string;
+	readonly privateKey: string;
+}
+
+/** VAPID signing key material accepted as either a P-256 JWK key pair or raw base64url strings. */
+export type VapidKeysInput = VapidKeys | RawVapidKeys;
+
 export interface GeneratedVapidKeys {
 	/** Private + public P-256 JWK for server-side VAPID signing. */
-	readonly jwk: VapidKeys & { readonly d: string };
+	readonly jwk: VapidKeys;
 	/** Base64url-encoded 65-byte uncompressed public key for browser `PushManager.subscribe()`. */
 	readonly publicKey: string;
+	/** Base64url-encoded 32-byte raw P-256 private key. */
+	readonly privateKey: string;
 }
 
 export interface VapidHeaderOptions {
@@ -55,6 +71,8 @@ export interface WebPushRequestOptions extends VapidHeaderOptions {
 export interface WebPushSendOptions extends WebPushRequestOptions {
 	/** Optional custom `fetch` implementation for testing or custom transports. */
 	readonly fetch?: typeof globalThis.fetch;
+	/** Optional `AbortSignal` to cancel or time out the underlying `fetch` request. */
+	readonly signal?: AbortSignal;
 }
 
 export interface WebPushRequest {
@@ -67,4 +85,15 @@ export interface WebPushRequest {
 export interface WebPushResponse {
 	readonly result: WebPushResultType;
 	readonly response: Response;
+}
+
+export interface WebPushClient {
+	generateVapidHeaders(endpoint: string, subject: string, options?: VapidHeaderOptions): Promise<{ readonly Authorization: string }>;
+	generateVapidV1Headers(
+		endpoint: string,
+		subject: string,
+		options?: VapidHeaderOptions,
+	): Promise<{ readonly Authorization: string; readonly 'Crypto-Key': string }>;
+	buildRequest(message: WebPushMessage, subscription: PushSubscription, options?: WebPushRequestOptions): Promise<WebPushRequest>;
+	send(message: WebPushMessage, subscription: PushSubscription, options?: WebPushSendOptions): Promise<WebPushResponse>;
 }
